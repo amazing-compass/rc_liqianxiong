@@ -34,18 +34,23 @@ fi
 
 json_get() { python3 -c "import sys,json;print(json.load(sys.stdin)$1)"; }
 
-echo "=== 1. 提交通知（带 header / body / 幂等键），接收端返回 200 ==="
-R=$(curl -s -X POST "$API/v1/notifications" -d '{
+PAYLOAD='{
   "url":"http://127.0.0.1:'"$RECV_PORT"'/ok",
   "headers":{"X-Vendor-Token":"abc"},
   "body":{"event":"user.registered","user_id":42},
-  "idempotency_key":"reg-42"}')
+  "idempotency_key":"reg-42"}'
+
+echo "=== 1. 提交通知（带 header / body / 幂等键），接收端返回 200 ==="
+R=$(curl -s -X POST "$API/v1/notifications" -d "$PAYLOAD")
 echo "$R"
 ID_OK=$(echo "$R" | json_get '["id"]')
 
-echo "=== 2. 相同幂等键重复提交 -> 去重，返回同一任务 ==="
-curl -s -X POST "$API/v1/notifications" \
-  -d '{"url":"http://127.0.0.1:'"$RECV_PORT"'/ok","idempotency_key":"reg-42"}'; echo
+echo "=== 2. 相同幂等键 + 相同内容重复提交 -> 去重，返回同一任务 ==="
+curl -s -X POST "$API/v1/notifications" -d "$PAYLOAD"; echo
+
+echo "=== 2b. 相同幂等键 + 不同内容 -> 409（拒绝静默吞掉新通知） ==="
+curl -s -w " [%{http_code}]\n" -X POST "$API/v1/notifications" \
+  -d '{"url":"http://127.0.0.1:'"$RECV_PORT"'/ok","body":"something-else","idempotency_key":"reg-42"}'
 
 echo "=== 3. 接收端先 503 两次再 200 -> 自动重试后成功 ==="
 ID_FLAKY=$(curl -s -X POST "$API/v1/notifications" \

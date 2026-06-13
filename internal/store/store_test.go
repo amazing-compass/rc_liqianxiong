@@ -69,12 +69,12 @@ func TestClaimDueLifecycle(t *testing.T) {
 		t.Fatalf("second ClaimDue: tasks=%v err=%v", again, err)
 	}
 
-	err = s.CompleteAttempt(Attempt{
+	applied, err := s.CompleteAttempt(Attempt{
 		TaskID: "ntf_1", AttemptNo: 1, StartedAt: time.Now(),
 		Duration: 50 * time.Millisecond, Outcome: "success", HTTPStatus: 200,
-	}, StatusSucceeded, 1, time.Now())
-	if err != nil {
-		t.Fatalf("CompleteAttempt: %v", err)
+	}, StatusSucceeded, 1, time.Now(), claimed[0].LeaseExpiresAt)
+	if err != nil || !applied {
+		t.Fatalf("CompleteAttempt: applied=%v err=%v", applied, err)
 	}
 
 	got, _ := s.GetTask("ntf_1")
@@ -150,19 +150,89 @@ func TestIdempotencyDedupe(t *testing.T) {
 	}
 }
 
+// TestStaleCompleteRejected 验证 fencing：租约过期、任务被重新领取后，
+// 旧 worker 的迟到结果必须被拒绝，不能覆盖新持有者推进的状态。
+func TestStaleCompleteRejected(t *testing.T) {
+	s := openTestStore(t)
+	if _, _, err := s.CreateTask(newTask("ntf_1")); err != nil {
+		t.Fatal(err)
+	}
+
+	// worker A 领取（短租约），随后"卡住"
+	first, err := s.ClaimDue(time.Now(), 10, 10*time.Millisecond)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim: %v %v", first, err)
+	}
+	staleFence := first[0].LeaseExpiresAt
+
+	// 租约过期 -> 恢复 -> worker B 重新领取并成功
+	time.Sleep(20 * time.Millisecond)
+	if _, err := s.RecoverExpiredLeases(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.ClaimDue(time.Now(), 10, time.Minute)
+	if err != nil || len(second) != 1 {
+		t.Fatalf("second claim: %v %v", second, err)
+	}
+	applied, err := s.CompleteAttempt(Attempt{
+		TaskID: "ntf_1", AttemptNo: 1, StartedAt: time.Now(), Outcome: "success", HTTPStatus: 200,
+	}, StatusSucceeded, 1, time.Now(), second[0].LeaseExpiresAt)
+	if err != nil || !applied {
+		t.Fatalf("worker B complete: applied=%v err=%v", applied, err)
+	}
+
+	// 迟到的 worker A 用过期租约回写：必须被拒绝
+	applied, err = s.CompleteAttempt(Attempt{
+		TaskID: "ntf_1", AttemptNo: 1, StartedAt: time.Now(), Outcome: "retryable", HTTPStatus: 503,
+	}, StatusPending, 1, time.Now(), staleFence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied {
+		t.Fatal("stale CompleteAttempt must be rejected")
+	}
+
+	got, _ := s.GetTask("ntf_1")
+	if got.Status != StatusSucceeded {
+		t.Errorf("status = %s, want succeeded (终态不得被迟到结果覆盖)", got.Status)
+	}
+	atts, _ := s.ListAttempts("ntf_1")
+	if len(atts) != 1 {
+		t.Errorf("attempts = %d, want 1 (作废的尝试不留记录)", len(atts))
+	}
+}
+
+// TestIdempotencyConflict 验证同键不同内容被显式拒绝而不是静默吞掉。
+func TestIdempotencyConflict(t *testing.T) {
+	s := openTestStore(t)
+	t1 := newTask("ntf_1")
+	t1.IdempotencyKey = "order-42"
+	if _, _, err := s.CreateTask(t1); err != nil {
+		t.Fatal(err)
+	}
+
+	t2 := newTask("ntf_2")
+	t2.IdempotencyKey = "order-42"
+	t2.Body = []byte(`{"k":"DIFFERENT"}`)
+	if _, _, err := s.CreateTask(t2); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("err = %v, want ErrIdempotencyConflict", err)
+	}
+}
+
 func TestRetryDead(t *testing.T) {
 	s := openTestStore(t)
 	if _, _, err := s.CreateTask(newTask("ntf_1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ClaimDue(time.Now(), 10, time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	err := s.CompleteAttempt(Attempt{
-		TaskID: "ntf_1", AttemptNo: 1, StartedAt: time.Now(), Outcome: "permanent", HTTPStatus: 400,
-	}, StatusDead, 1, time.Now())
+	claimed, err := s.ClaimDue(time.Now(), 10, time.Minute)
 	if err != nil {
 		t.Fatal(err)
+	}
+	applied, err := s.CompleteAttempt(Attempt{
+		TaskID: "ntf_1", AttemptNo: 1, StartedAt: time.Now(), Outcome: "permanent", HTTPStatus: 400,
+	}, StatusDead, 1, time.Now(), claimed[0].LeaseExpiresAt)
+	if err != nil || !applied {
+		t.Fatalf("CompleteAttempt: applied=%v err=%v", applied, err)
 	}
 
 	if err := s.RetryDead("ntf_1", time.Now()); err != nil {

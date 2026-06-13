@@ -254,6 +254,110 @@ func TestIdempotentSubmit(t *testing.T) {
 	}
 }
 
+// TestGracefulShutdownCompletesInFlight：停机不得中断在途投递、不得把
+// 取消记成失败尝试——否则一次普通重启就会烧掉任务的重试预算。
+func TestGracefulShutdownCompletesInFlight(t *testing.T) {
+	var calls atomic.Int32
+	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(300 * time.Millisecond) // 慢对端：保证取消发生在投递途中
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer recv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "shutdown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	disp := dispatcher.New(st, delivery.NewSender(2*time.Second), dispatcher.Config{
+		PollInterval: 10 * time.Millisecond,
+		Workers:      1,
+		Lease:        5 * time.Second,
+		Schedule:     []time.Duration{10 * time.Millisecond},
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { disp.Run(ctx); close(done) }()
+
+	now := time.Now()
+	task := &store.Task{
+		ID: "ntf_shutdown", URL: recv.URL, Method: http.MethodPost,
+		Status: store.StatusPending, MaxAttempts: 1,
+		NextAttemptAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	if _, _, err := st.CreateTask(task); err != nil {
+		t.Fatal(err)
+	}
+
+	// 等任务进入在途，再触发"停机"
+	deadline := time.Now().Add(3 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("delivery never started")
+	}
+	cancel()
+	<-done // Run 返回 == 在途投递已收尾
+
+	got, err := st.GetTask("ntf_shutdown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusSucceeded {
+		t.Fatalf("status = %s, want succeeded（停机不得把在途任务记为失败/死信）", got.Status)
+	}
+	atts, _ := st.ListAttempts("ntf_shutdown")
+	if len(atts) != 1 || atts[0].Outcome != delivery.OutcomeSuccess {
+		t.Fatalf("attempts = %+v, want exactly 1 success", atts)
+	}
+}
+
+// TestNullBodyDeliversEmpty：body 显式传 null 应等同于"无请求体"，
+// 而不是把 4 字节的字面量 null 发给对端。
+func TestNullBodyDeliversEmpty(t *testing.T) {
+	var gotLen atomic.Int64
+	gotLen.Store(-1)
+	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotLen.Store(int64(len(b)))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer recv.Close()
+
+	apiURL := startRelay(t)
+	id, code, _ := submit(t, apiURL, map[string]any{"url": recv.URL, "body": nil})
+	if code != http.StatusAccepted {
+		t.Fatalf("submit status = %d", code)
+	}
+	waitForStatus(t, apiURL, id, store.StatusSucceeded)
+	if n := gotLen.Load(); n != 0 {
+		t.Errorf("delivered body length = %d, want 0", n)
+	}
+}
+
+// TestIdempotencyConflict409：同键不同内容必须显式 409，不能静默吞掉。
+func TestIdempotencyConflict409(t *testing.T) {
+	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer recv.Close()
+
+	apiURL := startRelay(t)
+	_, code1, _ := submit(t, apiURL, map[string]any{
+		"url": recv.URL, "idempotency_key": "order-9", "body": "v1"})
+	if code1 != http.StatusAccepted {
+		t.Fatalf("first submit status = %d", code1)
+	}
+	_, code2, body2 := submit(t, apiURL, map[string]any{
+		"url": recv.URL, "idempotency_key": "order-9", "body": "v2-DIFFERENT"})
+	if code2 != http.StatusConflict {
+		t.Fatalf("conflicting submit status = %d, want 409 (body=%v)", code2, body2)
+	}
+}
+
 func TestValidation(t *testing.T) {
 	apiURL := startRelay(t)
 	cases := []struct {

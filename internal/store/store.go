@@ -5,7 +5,9 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,9 @@ const (
 var (
 	ErrNotFound = errors.New("task not found")
 	ErrNotDead  = errors.New("task is not in dead status")
+	// ErrIdempotencyConflict：同一 idempotency_key 提交了不同内容的请求。
+	// 静默返回旧任务会把一条新通知无声吞掉，必须显式报错让调用方修键。
+	ErrIdempotencyConflict = errors.New("idempotency_key reused with different request content")
 )
 
 // Task 是一次通知投递任务。业务系统提交完整的 HTTP 请求描述，
@@ -43,6 +48,12 @@ type Task struct {
 	NextAttemptAt  time.Time         `json:"next_attempt_at"`
 	CreatedAt      time.Time         `json:"created_at"`
 	UpdatedAt      time.Time         `json:"updated_at"`
+
+	// LeaseExpiresAt 是领取时写入的租约时间戳（unix 毫秒），同时充当
+	// fencing token：CompleteAttempt 只接受持有当前租约的 worker 的结果，
+	// 租约过期后被重新领取的任务，旧 worker 的迟到结果会被拒绝，
+	// 保证 succeeded/dead 终态不会被过期快照覆盖。
+	LeaseExpiresAt int64 `json:"-"`
 }
 
 // Attempt 是一次投递尝试的记录，用于排查"通知到底发没发出去、为什么失败"。
@@ -64,10 +75,13 @@ type Store struct {
 // Open 打开（必要时创建）SQLite 数据库并初始化 schema。
 //
 // WAL 提升并发读写表现；busy_timeout 避免偶发锁冲突直接报错。
+// synchronous(FULL)：每次提交 fsync。系统对外的承诺是"返回 202 即已持久化"，
+// NORMAL 在断电/内核崩溃时可能丢掉最近已提交的事务——"已确认却丢失"是
+// 至少一次语义下最糟的失败模式，用每次提交一次 fsync 的代价换掉它是值得的。
 // MaxOpenConns(1)：单连接串行化所有写入，从根上规避 SQLITE_BUSY，
 // 是单实例 MVP 用简单性换吞吐的刻意取舍。
 func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -92,6 +106,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 	headers          TEXT NOT NULL DEFAULT '{}',
 	body             BLOB,
 	idempotency_key  TEXT,
+	fingerprint      TEXT NOT NULL DEFAULT '', -- 请求内容指纹，幂等键冲突检测用
 	status           TEXT NOT NULL,
 	attempt_count    INTEGER NOT NULL DEFAULT 0,
 	max_attempts     INTEGER NOT NULL,
@@ -120,9 +135,17 @@ CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id);
 	return err
 }
 
-// CreateTask 落库一个新任务。若 idempotency_key 已存在，返回已有任务和
-// existed=true，不重复入队——这样业务系统对本系统的提交也可以安全重试。
+// CreateTask 落库一个新任务。若 idempotency_key 已存在：内容相同则返回
+// 已有任务和 existed=true（业务系统对本系统的提交可以安全重试）；
+// 内容不同则返回 ErrIdempotencyConflict——静默吞掉一条不同的通知，
+// 对一个以可靠送达为使命的系统是最隐蔽的丢失路径。
 func (s *Store) CreateTask(t *Task) (existing *Task, existed bool, err error) {
+	headers, err := json.Marshal(t.Headers)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal headers: %w", err)
+	}
+	fp := fingerprint(t.Method, t.URL, headers, t.Body)
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, false, err
@@ -130,10 +153,14 @@ func (s *Store) CreateTask(t *Task) (existing *Task, existed bool, err error) {
 	defer tx.Rollback()
 
 	if t.IdempotencyKey != "" {
-		var id string
-		err := tx.QueryRow(`SELECT id FROM tasks WHERE idempotency_key = ?`, t.IdempotencyKey).Scan(&id)
+		var id, prevFP string
+		err := tx.QueryRow(`SELECT id, fingerprint FROM tasks WHERE idempotency_key = ?`,
+			t.IdempotencyKey).Scan(&id, &prevFP)
 		switch {
 		case err == nil:
+			if prevFP != fp {
+				return nil, false, ErrIdempotencyConflict
+			}
 			if err := tx.Commit(); err != nil {
 				return nil, false, err
 			}
@@ -144,15 +171,11 @@ func (s *Store) CreateTask(t *Task) (existing *Task, existed bool, err error) {
 		}
 	}
 
-	headers, err := json.Marshal(t.Headers)
-	if err != nil {
-		return nil, false, fmt.Errorf("marshal headers: %w", err)
-	}
 	_, err = tx.Exec(`
-INSERT INTO tasks (id, url, method, headers, body, idempotency_key, status,
+INSERT INTO tasks (id, url, method, headers, body, idempotency_key, fingerprint, status,
 	attempt_count, max_attempts, next_attempt_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.URL, t.Method, string(headers), t.Body, nullIfEmpty(t.IdempotencyKey),
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.URL, t.Method, string(headers), t.Body, nullIfEmpty(t.IdempotencyKey), fp,
 		t.Status, t.AttemptCount, t.MaxAttempts,
 		t.NextAttemptAt.UnixMilli(), t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli())
 	if err != nil {
@@ -161,12 +184,23 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	return nil, false, tx.Commit()
 }
 
+// fingerprint 是请求内容的稳定摘要（headers 由 encoding/json 按键排序，
+// 序列化结果确定）。
+func fingerprint(method, url string, headersJSON, body []byte) string {
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte(method), []byte(url), headersJSON, body} {
+		h.Write(part)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+const taskColumns = `id, url, method, headers, body, COALESCE(idempotency_key, ''), status,
+	attempt_count, max_attempts, next_attempt_at, COALESCE(lease_expires_at, 0), created_at, updated_at`
+
 // GetTask 按 ID 查询任务。
 func (s *Store) GetTask(id string) (*Task, error) {
-	row := s.db.QueryRow(`
-SELECT id, url, method, headers, body, COALESCE(idempotency_key, ''), status,
-	attempt_count, max_attempts, next_attempt_at, created_at, updated_at
-FROM tasks WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT `+taskColumns+` FROM tasks WHERE id = ?`, id)
 	return scanTask(row)
 }
 
@@ -181,8 +215,7 @@ func (s *Store) ClaimDue(now time.Time, limit int, lease time.Duration) ([]*Task
 	defer tx.Rollback()
 
 	rows, err := tx.Query(`
-SELECT id, url, method, headers, body, COALESCE(idempotency_key, ''), status,
-	attempt_count, max_attempts, next_attempt_at, created_at, updated_at
+SELECT `+taskColumns+`
 FROM tasks
 WHERE status = ? AND next_attempt_at <= ?
 ORDER BY next_attempt_at
@@ -215,6 +248,7 @@ UPDATE tasks SET status = ?, lease_expires_at = ?, updated_at = ? WHERE id = ?`,
 			return nil, err
 		}
 		t.Status = StatusDelivering
+		t.LeaseExpiresAt = leaseExpiry // fencing token，见 Task 字段注释
 	}
 	return tasks, tx.Commit()
 }
@@ -233,12 +267,34 @@ WHERE status = ? AND lease_expires_at < ?`,
 }
 
 // CompleteAttempt 在一个事务里记录本次尝试明细，并把任务推进到新状态。
-func (s *Store) CompleteAttempt(rec Attempt, newStatus string, attemptCount int, nextAttemptAt time.Time) error {
+//
+// leaseFence 是 worker 领取任务时拿到的租约时间戳（Task.LeaseExpiresAt）。
+// 状态更新带 status='delivering' AND lease_expires_at=fence 守卫：若任务的
+// 租约已过期、被恢复并重新领取（甚至已被另一个 worker 推进到终态），
+// 迟到的旧结果会匹配 0 行——返回 applied=false 且不留 attempt 记录，
+// 旧 worker 的过期快照永远无法覆盖新状态。
+func (s *Store) CompleteAttempt(rec Attempt, newStatus string, attemptCount int, nextAttemptAt time.Time, leaseFence int64) (applied bool, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
+
+	res, err := tx.Exec(`
+UPDATE tasks SET status = ?, attempt_count = ?, next_attempt_at = ?, lease_expires_at = NULL, updated_at = ?
+WHERE id = ? AND status = ? AND COALESCE(lease_expires_at, 0) = ?`,
+		newStatus, attemptCount, nextAttemptAt.UnixMilli(), time.Now().UnixMilli(),
+		rec.TaskID, StatusDelivering, leaseFence)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, nil // 租约已易主，本次结果作废
+	}
 
 	var httpStatus any
 	if rec.HTTPStatus != 0 {
@@ -249,15 +305,9 @@ INSERT INTO attempts (task_id, attempt_no, started_at, duration_ms, outcome, htt
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		rec.TaskID, rec.AttemptNo, rec.StartedAt.UnixMilli(), rec.Duration.Milliseconds(),
 		rec.Outcome, httpStatus, nullIfEmpty(rec.Error)); err != nil {
-		return err
+		return false, err
 	}
-	if _, err := tx.Exec(`
-UPDATE tasks SET status = ?, attempt_count = ?, next_attempt_at = ?, lease_expires_at = NULL, updated_at = ?
-WHERE id = ?`,
-		newStatus, attemptCount, nextAttemptAt.UnixMilli(), time.Now().UnixMilli(), rec.TaskID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return true, tx.Commit()
 }
 
 // ListAttempts 返回任务的全部投递尝试，按时间正序。
@@ -287,7 +337,7 @@ FROM attempts WHERE task_id = ? ORDER BY id`, taskID)
 // RetryDead 手动复活死信任务：重置计数、立即可投递。仅允许 dead 状态。
 func (s *Store) RetryDead(id string, now time.Time) error {
 	res, err := s.db.Exec(`
-UPDATE tasks SET status = ?, attempt_count = 0, next_attempt_at = ?, updated_at = ?
+UPDATE tasks SET status = ?, attempt_count = 0, next_attempt_at = ?, lease_expires_at = NULL, updated_at = ?
 WHERE id = ? AND status = ?`,
 		StatusPending, now.UnixMilli(), now.UnixMilli(), id, StatusDead)
 	if err != nil {
@@ -315,7 +365,7 @@ func scanTask(row rowScanner) (*Task, error) {
 	var headers string
 	var nextAt, createdAt, updatedAt int64
 	err := row.Scan(&t.ID, &t.URL, &t.Method, &headers, &t.Body, &t.IdempotencyKey,
-		&t.Status, &t.AttemptCount, &t.MaxAttempts, &nextAt, &createdAt, &updatedAt)
+		&t.Status, &t.AttemptCount, &t.MaxAttempts, &nextAt, &t.LeaseExpiresAt, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

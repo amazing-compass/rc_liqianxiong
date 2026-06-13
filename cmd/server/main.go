@@ -35,7 +35,7 @@ func main() {
 		poll        = flag.Duration("poll", time.Second, "任务轮询间隔")
 		batch       = flag.Int("batch", 32, "每轮领取的任务数上限")
 		sendTimeout = flag.Duration("send-timeout", 10*time.Second, "单次投递的 HTTP 超时")
-		lease       = flag.Duration("lease", time.Minute, "任务租约时长（应明显大于投递超时）")
+		lease       = flag.Duration("lease", time.Minute, "任务租约时长（需覆盖整批任务排队+投递的最坏耗时，过小会自动调高）")
 		schedule    = flag.String("retry-schedule", "", "自定义重试间隔，逗号分隔（如 2s,4s,8s），默认为内置退避表")
 	)
 	flag.Parse()
@@ -46,6 +46,18 @@ func main() {
 	if err != nil {
 		log.Error("invalid -retry-schedule", "err", err)
 		os.Exit(1)
+	}
+
+	// 租约从领取落库时刻起算，被领取的任务还要在 channel 里排队等空闲
+	// worker：一批 batch 个任务由 workers 个 worker 消化，最坏要
+	// ceil(batch/workers) 个投递超时才轮到最后一个。租约不足以覆盖
+	// "排队 + 投递 + 一个超时的余量"时，仍在正常推进的任务会被误判为
+	// 孤儿、被重复领取并发投递——这里直接校验并调高，杜绝误配。
+	waves := (*batch + *workers - 1) / *workers
+	if minLease := time.Duration(waves+1) * (*sendTimeout); *lease < minLease {
+		log.Warn("lease too short for batch/workers/send-timeout, raising",
+			"configured", *lease, "effective", minLease)
+		*lease = minLease
 	}
 
 	st, err := store.Open(*dbPath)
@@ -72,7 +84,16 @@ func main() {
 		close(dispDone)
 	}()
 
-	httpSrv := &http.Server{Addr: *addr, Handler: api.New(st, log)}
+	httpSrv := &http.Server{
+		Addr:    *addr,
+		Handler: api.New(st, log),
+		// 入站方向同样要有超时纪律：默认值全是无限，慢客户端（或有 bug 的
+		// 受信调用方）会无限期占用连接和 goroutine。通知体上限仅 1MB，
+		// 这组保守值对正常调用方毫无感知。
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 	httpErr := make(chan error, 1)
 	go func() { httpErr <- httpSrv.ListenAndServe() }()
 	log.Info("relay started", "addr", *addr, "db", *dbPath)

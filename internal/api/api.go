@@ -5,6 +5,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -109,6 +110,11 @@ func (s *Server) createNotification(w http.ResponseWriter, r *http.Request) {
 	}
 
 	existing, existed, err := s.store.CreateTask(task)
+	if errors.Is(err, store.ErrIdempotencyConflict) {
+		// 同键不同内容：直接报错比静默吞掉一条新通知诚实得多。
+		writeError(w, http.StatusConflict, "idempotency_key already used with a different request")
+		return
+	}
 	if err != nil {
 		s.log.Error("create task", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to persist notification")
@@ -165,21 +171,20 @@ func (s *Server) retryNotification(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// normalizeBody 让调用方两种写法都自然：
+// normalizeBody 让调用方的几种写法都符合直觉：
+//   - body 缺失或为 null   -> 无请求体（null 是各语言序列化器表达"无"的
+//     常见输出，按字面量投递 4 字节 "null" 几乎一定不是调用方的意图）；
 //   - body 传 JSON 对象/数组 -> 原样投递；
 //   - body 传 JSON 字符串   -> 解出字符串内容投递（配合自定义 Content-Type
 //     可发送表单、XML 等非 JSON 载荷）。
 func normalizeBody(raw json.RawMessage) ([]byte, error) {
-	if len(raw) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
-	trimmed := raw
-	for len(trimmed) > 0 && (trimmed[0] == ' ' || trimmed[0] == '\t' || trimmed[0] == '\n' || trimmed[0] == '\r') {
-		trimmed = trimmed[1:]
-	}
-	if len(trimmed) > 0 && trimmed[0] == '"' {
+	if trimmed[0] == '"' {
 		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
+		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return nil, err
 		}
 		return []byte(s), nil
